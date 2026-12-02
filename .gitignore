@@ -1,0 +1,21 @@
+# captured activity data - contains private paths, domains and endpoints
+runs/
+.logs/
+*.ndjson
+dns.log
+nettop.csv
+hosts.txt
+domains.txt
+SUMMARY.md
+app-stdout.log
+harness.log
+processes.log
+resources.log
+network.log
+files.log
+identity.txt
+launchd-*.txt
+launchagents-*.txt
+on-disk-*.txt
+
+.DS_Store
