@@ -69,10 +69,12 @@ ln -sfn "$OUT" "$BASE/latest"
 chown "$TARGET_USER" "$BASE" 2>/dev/null
 chown -R "$TARGET_USER" "$OUT" 2>/dev/null
 
-log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$OUT/harness.log"; }
+# NOTE: the helper must not be called `log` - a shell function shadows /usr/bin/log,
+# which silently broke every `log stream` invocation until this was renamed.
+note() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$OUT/harness.log"; }
 muse_pids() { ps -axo pid=,command= | awk '/\/Applications\/Muse\.app\/Contents\/MacOS\//{print $1}'; }
 
-log "user=$TARGET_USER home=$TARGET_HOME out=$OUT duration=${SECS}s"
+note "user=$TARGET_USER home=$TARGET_HOME out=$OUT duration=${SECS}s"
 
 # each run owns its own directory; earlier runs are left untouched
 : > "$OUT/app-stdout.log"
@@ -97,8 +99,10 @@ MONS=()
 start_mon() { local f="$1"; shift; "$@" >> "$OUT/$f" 2>&1 & MONS+=("$!"); }
 
 # ---------------------------------------------------------------- user-level monitors
-start_mon unified.ndjson log stream --style ndjson --level debug --predicate \
-  'processImagePath BEGINSWITH "/Applications/Muse.app/" OR process == "Muse" OR eventMessage CONTAINS "com.meta.endo"'
+MUSE_PRED='processImagePath BEGINSWITH "/Applications/Muse.app/" OR process == "Muse" OR eventMessage CONTAINS "com.meta.endo"'
+TCC_PRED='subsystem == "com.apple.TCC" OR subsystem == "com.apple.backgroundtaskmanagement"'
+T0="$(date '+%Y-%m-%d %H:%M:%S')"
+start_mon unified.stream.ndjson log stream --style ndjson --level debug --predicate "$MUSE_PRED"
 
 poll() {
   local ts pids plist tmp line p
@@ -108,7 +112,7 @@ poll() {
     pids="$(muse_pids)"
     if [ -n "$pids" ]; then
       plist="$(echo $pids | tr ' ' ',')"
-      ps -o pid=,ppid=,pgid=,user=,etime=,command= -p "$plist" 2>/dev/null | cut -c1-170 |
+      ps -o pid=,ppid=,pgid=,user=,lstart=,command= -p "$plist" 2>/dev/null | cut -c1-200 |
       while IFS= read -r line; do
         if ! grep -Fxq "$line" "$OUT/.seen_proc"; then
           printf '%s\t%s\n' "$ts" "$line" >> "$OUT/processes.log"
@@ -150,23 +154,23 @@ poll & MONS+=("$!")
 # ---------------------------------------------------------------- launch as the user
 APP_STARTED=0
 if [ -n "$(muse_pids)" ]; then
-  log "Muse already running - attaching to the existing instance"
+  note "Muse already running - attaching to the existing instance"
 else
-  log "launching Muse as $TARGET_USER"
+  note "launching Muse as $TARGET_USER"
   launchctl asuser "$TARGET_UID" sudo -u "$TARGET_USER" sh -c \
     "\"$APP/Contents/MacOS/Muse\" >> \"$OUT/app-stdout.log\" 2>&1 &" >/dev/null 2>&1
   APP_STARTED=1
   for _ in $(seq 1 40); do [ -n "$(muse_pids)" ] && break; sleep 0.5; done
   if [ -z "$(muse_pids)" ]; then
-    log "direct launch did not register - trying LaunchServices (open -a)"
+    note "direct launch did not register - trying LaunchServices (open -a)"
     launchctl asuser "$TARGET_UID" sudo -u "$TARGET_USER" open -a "$APP" >/dev/null 2>&1
     for _ in $(seq 1 40); do [ -n "$(muse_pids)" ] && break; sleep 0.5; done
   fi
 fi
 sleep 2
 PIDS="$(muse_pids | tr '\n' ' ')"
-if [ -z "${PIDS// /}" ]; then log "ERROR: Muse never appeared; writing report with polling data only"; fi
-log "muse pids: $PIDS"
+if [ -z "${PIDS// /}" ]; then note "ERROR: Muse never appeared; writing report with polling data only"; fi
+note "muse pids: $PIDS"
 
 # ---------------------------------------------------------------- kernel-level tracers
 NTOPK=()
@@ -183,22 +187,21 @@ if [ "$(id -u)" -eq 0 ]; then
   start_mon eslogger-exec.ndjson eslogger exec fork exit
   start_mon dns.log tcpdump -n -l -i any -s 0 'udp port 53 or tcp port 53'
   [ "${#NTOPK[@]}" -gt 0 ] && start_mon nettop.csv nettop -L 0 -s 2 -n -x "${NTOPK[@]}"
-  start_mon tcc-btm.ndjson log stream --style ndjson --predicate \
-    'subsystem == "com.apple.TCC" OR subsystem == "com.apple.backgroundtaskmanagement"'
-  log "root tracers started (eslogger, tcpdump/DNS, nettop, TCC+BTM)"
+  start_mon tcc-btm.ndjson log stream --style ndjson --predicate "$TCC_PRED"
+  note "root tracers started (eslogger, tcpdump/DNS, nettop, TCC+BTM)"
 else
-  log "WARNING: not root - kernel-level tracers skipped (run via sudo for full coverage)"
+  note "WARNING: not root - kernel-level tracers skipped (run via sudo for full coverage)"
 fi
 
 # ---------------------------------------------------------------- run
-log "recording for ${SECS}s - Ctrl-C to stop early"
+note "recording for ${SECS}s - Ctrl-C to stop early"
 
 finish() {
   for p in "${MONS[@]}"; do kill "$p" 2>/dev/null; done
   sleep 1
   for p in "${MONS[@]}"; do kill -9 "$p" 2>/dev/null; done
   if [ "$TERMINATE" -eq 1 ] && [ "$APP_STARTED" -eq 1 ]; then
-    log "quitting Muse"
+    note "quitting Muse"
     launchctl asuser "$TARGET_UID" sudo -u "$TARGET_USER" osascript \
       -e 'tell application "Muse" to quit' >/dev/null 2>&1 || { for p in $PIDS; do kill "$p" 2>/dev/null; done; }
   fi
@@ -208,6 +211,12 @@ finish() {
   find "$TARGET_HOME/Library/Application Support/com.meta.endo" "$TARGET_HOME/Library/Caches/com.meta.endo" \
                 "$TARGET_HOME/Library/Containers/com.meta.endo" -maxdepth 3 2>/dev/null | head -400 \
     > "$OUT/on-disk-after.txt"
+
+  # One-shot read of the persisted log store over the recording window. The live stream
+  # above can lose its block-buffered tail when killed; this cannot.
+  log show --style ndjson --info --debug --start "$T0" --end "$(date '+%Y-%m-%d %H:%M:%S')" \
+    --predicate "$MUSE_PRED" > "$OUT/unified.ndjson" 2> "$OUT/.logshow.err"
+  [ -s "$OUT/unified.ndjson" ] || cp "$OUT/unified.stream.ndjson" "$OUT/unified.ndjson" 2>/dev/null
 
   # hostnames it resolved
   grep -oE '(A|AAAA|HTTPS|CNAME|PTR)\? [^ ]+' "$OUT/dns.log" 2>/dev/null |
@@ -289,11 +298,11 @@ finish() {
 
   chown -R "$TARGET_USER" "$OUT" "$BASE/runs.log" 2>/dev/null
   rm -f "$OUT/.seen_proc" "$OUT/.seen_net" "$OUT/.seen_file" "$OUT/.launchctl.samples" "$OUT/.lsof.tmp"
-  log "done - report: $OUT/SUMMARY.md"
+  note "done - report: $OUT/SUMMARY.md"
   echo
   head -30 "$OUT/SUMMARY.md"
 }
-trap 'log "interrupted"; finish; exit 0' INT TERM
+trap 'note "interrupted"; finish; exit 0' INT TERM
 
 sleep "$SECS"
 finish
