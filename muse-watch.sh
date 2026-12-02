@@ -302,7 +302,7 @@ finish() {
   echo
   head -30 "$OUT/SUMMARY.md"
 }
-trap 'note "interrupted"; finish; exit 0' INT TERM
+trap 'note "interrupted"; finish; exit 0' INT TERM HUP
 
 sleep "$SECS"
 finish
